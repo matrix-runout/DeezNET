@@ -15,7 +15,7 @@ public class MusicBrainzLookup
     {
         _client = client ?? new HttpClient();
         // from the assembly, so it can't drift from <Version> in Directory.Build.props
-        _userAgent = userAgent ?? $"DeezNET/{typeof(MusicBrainzLookup).Assembly.GetName().Version?.ToString(3) ?? "0.0.0"} (https://github.com/jasonpatrickellykrause/DeezNET)";
+        _userAgent = userAgent ?? $"DeezNET/{typeof(MusicBrainzLookup).Assembly.GetName().Version?.ToString(3) ?? "0.0.0"} (https://github.com/matrix-runout/DeezNET)";
     }
 
     /// <summary>
