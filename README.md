@@ -4,7 +4,7 @@
 A .NET Deezer API wrapper and track downloading library. There's a CLI tool in there as well.
 
 ## About this fork
-This is a fork of [TrevTV/DeezNET](https://github.com/TrevTV/DeezNET). The upstream repository's last change was in May 2025, and its maintainer isn't merging pull requests. This fork keeps the library working for [Lidarr.Plugin.Deezer](https://github.com/jasonpatrickellykrause/Lidarr.Plugin.Deezer), which builds it from source as a submodule.
+This is a fork of [TrevTV/DeezNET](https://github.com/TrevTV/DeezNET). The upstream repository's last change was in May 2025, and its maintainer isn't merging pull requests. This fork keeps the library working for [Lidarr.Plugin.Deezer](https://github.com/matrix-runout/Lidarr.Plugin.Deezer), which builds it from source as a submodule.
 
 The NuGet badge above and the package on NuGet are TrevTV's release (1.2.1). This fork isn't published to NuGet. Reference it as a project or submodule instead.
 
@@ -15,6 +15,10 @@ The main differences from upstream:
 - The library can tag tracks with MusicBrainz IDs.
 
 ## Changelog
+
+### 1.2.7
+**Changes**
+- The repository moved to `matrix-runout/DeezNET`. The MusicBrainz user agent now links to the new address.
 
 ### 1.2.6
 **Fixes**
