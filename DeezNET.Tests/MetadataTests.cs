@@ -28,5 +28,26 @@ namespace DeezNET.Tests
         {
             Downloader.ParseYear(null).ShouldBeNull();
         }
+
+        [Fact]
+        public void TrackTitleIncludesTheVersion()
+        {
+            var data = new JObject { ["SNG_TITLE"] = "Watch The Sunrise", ["VERSION"] = "(Axwell Remode)" };
+
+            Downloader.TrackTitle(data).ShouldBe("Watch The Sunrise (Axwell Remode)");
+        }
+
+        [Theory]
+        [InlineData(null)]
+        [InlineData("")]
+        [InlineData("  ")]
+        public void TrackTitleWithoutAVersionIsTheTitle(string? version)
+        {
+            var data = new JObject { ["SNG_TITLE"] = "Watch The Sunrise" };
+            if (version != null)
+                data["VERSION"] = version;
+
+            Downloader.TrackTitle(data).ShouldBe("Watch The Sunrise");
+        }
     }
 }
