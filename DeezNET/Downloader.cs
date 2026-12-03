@@ -369,7 +369,7 @@ public class Downloader
         byte[]? albumArt = null;
         try { albumArt = await GetArtBytes(page["DATA"]!["ALB_PICTURE"]!.ToString(), coverResolution, token); } catch (UnavailableArtException) { }
 
-        track.Tag.Title = page["DATA"]!["SNG_TITLE"]!.ToString();
+        track.Tag.Title = TrackTitle(page["DATA"]!);
         track.Tag.Album = page["DATA"]!["ALB_TITLE"]!.ToString();
         track.Tag.Performers = page["DATA"]!["ARTISTS"]!.Select(a => a["ART_NAME"]!.ToString()).ToArray();
         track.Tag.AlbumArtists = albumPage["DATA"]!["ARTISTS"]!.Select(a => a["ART_NAME"]!.ToString()).ToArray();
@@ -497,6 +497,17 @@ public class Downloader
         }
 
         track.Save();
+    }
+
+    // Deezer keeps a track's mix or edit apart from its title: SNG_TITLE "Watch The Sunrise", VERSION "(Axwell Remode)".
+    // Without the version every track of a remix release is tagged with the same title, and Lidarr, which matches
+    // tracks by title, can only tell them apart by length.
+    internal static string TrackTitle(JToken data)
+    {
+        string title = data["SNG_TITLE"]!.ToString();
+        string? version = data["VERSION"]?.ToString().Trim();
+
+        return string.IsNullOrEmpty(version) ? title : $"{title} {version}";
     }
 
     // reads the year from a yyyy-MM-dd date, treating 0000 and anything unparseable as missing
