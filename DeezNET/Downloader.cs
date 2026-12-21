@@ -30,6 +30,12 @@ public class Downloader
     public TimeSpan? ReadTimeout { get; set; } = TimeSpan.FromSeconds(60);
 
     /// <summary>
+    /// How long tagging waits for an album's genres from Deezer's public API before it tags the track without them.
+    /// Null waits for as long as the HTTP client does.
+    /// </summary>
+    public TimeSpan? GenreLookupTimeout { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>
     /// Downloads and decrypts track data for a given ID and bitrate.
     /// </summary>
     /// <param name="trackId">The track ID to download.</param>
@@ -351,20 +357,33 @@ public class Downloader
         return json.ToObject<TrackUrls>()!;
     }
 
+    // The public API is only needed for genres, so nothing it does should fail the tag write or hold it up for long.
+    // A lookup that times out throws OperationCanceledException like a cancelled one does, so only the caller's own
+    // token decides whether to stop.
+    internal async Task<string[]?> GetGenres(long albumId, CancellationToken token = default)
+    {
+        using CancellationTokenSource lookup = CancellationTokenSource.CreateLinkedTokenSource(token);
+        if (GenreLookupTimeout != null)
+            lookup.CancelAfter(GenreLookupTimeout.Value);
+
+        try
+        {
+            JToken publicAlbum = await _publicApi.GetAlbum(albumId, token: lookup.Token);
+            return (publicAlbum["genres"]?["data"] as JArray)?.Select(a => a["name"]?.ToString()).OfType<string>().ToArray();
+        }
+        catch (Exception) when (!token.IsCancellationRequested)
+        {
+            return null;
+        }
+    }
+
     private async Task ApplyMetadataToTagLibFile(TagLib.File track, long trackId, int coverResolution = 512, string lyrics = "", MusicBrainzIds? mbids = null, CancellationToken token = default)
     {
         JToken page = await _gw.GetTrackPage(trackId, token);
         long albumId = long.Parse(page["DATA"]!["ALB_ID"]!.ToString());
         JToken albumPage = await _gw.GetAlbumPage(albumId, token);
 
-        // the public API is only needed for genres, so a quota error or missing genre list shouldn't fail the whole tag write
-        string[]? genres = null;
-        try
-        {
-            JToken publicAlbum = await _publicApi.GetAlbum(albumId, token: token);
-            genres = (publicAlbum["genres"]?["data"] as JArray)?.Select(a => a["name"]?.ToString()).OfType<string>().ToArray();
-        }
-        catch (Exception e) when (e is not OperationCanceledException) { }
+        string[]? genres = await GetGenres(albumId, token);
 
         byte[]? albumArt = null;
         try { albumArt = await GetArtBytes(page["DATA"]!["ALB_PICTURE"]!.ToString(), coverResolution, token); } catch (UnavailableArtException) { }
