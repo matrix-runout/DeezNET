@@ -31,7 +31,7 @@ public class Downloader
 
     /// <summary>
     /// How long tagging waits for an album's genres from Deezer's public API before it tags the track without them.
-    /// Null waits for as long as the HTTP client does.
+    /// Null, a negative value, or one longer than about 24 days waits for as long as the HTTP client does.
     /// </summary>
     public TimeSpan? GenreLookupTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
@@ -363,16 +363,23 @@ public class Downloader
     internal async Task<string[]?> GetGenres(long albumId, CancellationToken token = default)
     {
         using CancellationTokenSource lookup = CancellationTokenSource.CreateLinkedTokenSource(token);
-        if (GenreLookupTimeout != null)
-            lookup.CancelAfter(GenreLookupTimeout.Value);
+        // a limit the timer cannot hold (negative, or longer than about 24 days) means no limit rather than a failed tag write
+        if (GenreLookupTimeout is { } limit && limit >= TimeSpan.Zero && limit.TotalMilliseconds <= int.MaxValue)
+            lookup.CancelAfter(limit);
 
         try
         {
             JToken publicAlbum = await _publicApi.GetAlbum(albumId, token: lookup.Token);
-            return (publicAlbum["genres"]?["data"] as JArray)?.Select(a => a["name"]?.ToString()).OfType<string>().ToArray();
+            return (publicAlbum["genres"]?["data"] as JArray)?
+                .Select(a => a["name"]?.ToString())
+                .Where(name => !string.IsNullOrWhiteSpace(name))
+                .OfType<string>()
+                .ToArray();
         }
-        catch (Exception) when (!token.IsCancellationRequested)
+        catch (Exception)
         {
+            // a caller who cancelled gets a cancellation, whatever the lookup happened to fail with
+            token.ThrowIfCancellationRequested();
             return null;
         }
     }
