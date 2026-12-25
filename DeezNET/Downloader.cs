@@ -265,7 +265,8 @@ public class Downloader
 
         // a track Deezer lists no file for at this bitrate has no source either, so the request for one is skipped
         TrackUrls.Datum? data = null;
-        if (!HasNoFile(page["DATA"], bitrate))
+        bool skipped = HasNoFile(page["DATA"], bitrate);
+        if (!skipped)
         {
             TrackUrls urls = await GetTrackUrl(page["DATA"]!["TRACK_TOKEN"]!.ToString(), bitrate, token);
             data = urls.Data?.FirstOrDefault();
@@ -280,6 +281,7 @@ public class Downloader
         // delivered the release again. The app plays that one instead. A fallback can have a fallback of its own.
         HashSet<long> tried = [trackId];
         JToken? current = page["DATA"];
+        string? fallbackError = null;
         while (encryptedUri == null && tried.Count <= MAX_TRACK_FALLBACKS && GetFallbackId(current) is { } fallbackId && tried.Add(fallbackId))
         {
             try
@@ -302,6 +304,8 @@ public class Downloader
             }
             catch (Exception e) when (e is APIException or InvalidIDException or JsonException)
             {
+                fallbackError = e.Message;
+
                 // A fallback Deezer can't show or serve, or answers for with an error page, is the same as none: report
                 // the original track's error, after the lower bitrate has had its turn. A rejected ARL and a
                 // cancellation still propagate.
@@ -317,7 +321,12 @@ public class Downloader
             // deezer explains why a track has no sources (rights, region) in a per-track error
             TrackUrls.Error? error = data?.Errors?.FirstOrDefault();
             string reason = error != null ? $" Deezer returned error {error.Code}: {error.Message}"
-                : data == null ? " Deezer lists no file for it at this bitrate." : "";
+                : skipped ? " Deezer lists no file for it at this bitrate." : "";
+
+            // with the track's own request skipped, a failing fallback is the only thing Deezer was asked
+            if (skipped && fallbackError != null)
+                reason += $" Its fallback failed: {fallbackError}";
+
             throw new NoSourcesAvailableException($"Track ID {trackId} has no available media sources for bitrate {bitrate}.{reason}");
         }
 
