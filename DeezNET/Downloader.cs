@@ -284,10 +284,11 @@ public class Downloader
                 encryptedUri = fallbackUrls.Data?.FirstOrDefault()?.Media?.FirstOrDefault()?.Sources?.FirstOrDefault()?.Url;
                 sourceId = fallbackId;
             }
-            catch (Exception e) when (e is APIException or InvalidIDException)
+            catch (Exception e) when (e is APIException or InvalidIDException or JsonException)
             {
-                // A fallback Deezer can't show or serve is the same as none: report the original track's error, after
-                // the lower bitrate has had its turn. A rejected ARL and a cancellation still propagate.
+                // A fallback Deezer can't show or serve, or answers for with an error page, is the same as none: report
+                // the original track's error, after the lower bitrate has had its turn. A rejected ARL and a
+                // cancellation still propagate.
                 break;
             }
         }
@@ -313,6 +314,11 @@ public class Downloader
         if (!response.IsSuccessStatusCode)
         {
             response.Dispose();
+
+            // a fallback the CDN refuses is no better than one with no source, so the lower bitrate still gets its turn
+            if (sourceId != trackId && fallback != null)
+                return await GetEncryptedTrackData(trackId, fallback.Value, token: token);
+
             throw new APIException($"The Deezer CDN returned {(int)response.StatusCode} {response.ReasonPhrase} for track ID {trackId} at bitrate {bitrate}.");
         }
 

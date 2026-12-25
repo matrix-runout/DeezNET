@@ -236,6 +236,36 @@ namespace DeezNET.Tests
             error.Message.ShouldContain("track ID 1 ");
         }
 
+        [Fact]
+        public async Task ACdnErrorForTheFallbackStillTriesTheLowerBitrate()
+        {
+            ScriptedDeezer deezer = new();
+            deezer.Pages[1] = () => Results(Page(1, fallback: 2));
+            deezer.Pages[2] = () => Results(Page(2));
+            deezer.Media[1] = format => format == "MP3_128" ? Source("1") : NO_RIGHTS;
+            deezer.Media[2] = format => format == "MP3_320" ? Source("gone") : NO_RIGHTS;
+            deezer.Cdn["/1"] = Encoding.UTF8.GetBytes("lower");
+
+            byte[] audio = await DownloaderFor(deezer).GetRawTrackBytes(1, Bitrate.MP3_320, Bitrate.MP3_128);
+
+            Encoding.UTF8.GetString(audio).ShouldBe("lower");
+        }
+
+        [Fact]
+        public async Task AnErrorPageForTheFallbacksSourcesStillTriesTheLowerBitrate()
+        {
+            ScriptedDeezer deezer = new();
+            deezer.Pages[1] = () => Results(Page(1, fallback: 2));
+            deezer.Pages[2] = () => Results(Page(2));
+            deezer.Media[1] = format => format == "MP3_128" ? Source("1") : NO_RIGHTS;
+            deezer.Media[2] = _ => "<html>502 Bad Gateway</html>";
+            deezer.Cdn["/1"] = Encoding.UTF8.GetBytes("lower");
+
+            byte[] audio = await DownloaderFor(deezer).GetRawTrackBytes(1, Bitrate.MP3_320, Bitrate.MP3_128);
+
+            Encoding.UTF8.GetString(audio).ShouldBe("lower");
+        }
+
         [Theory]
         [InlineData("""{"FALLBACK":{"SNG_ID":null}}""", null)]
         [InlineData("""{"FALLBACK":{"SNG_ID":""}}""", null)]
