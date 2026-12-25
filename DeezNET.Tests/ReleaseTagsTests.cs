@@ -35,7 +35,7 @@ namespace DeezNET.Tests
 
             using TagLib.File saved = TagLib.File.Create(path);
             saved.Tag.ISRC.ShouldBe("GBABC2400001");
-            saved.Tag.Publisher.ShouldBe("Example Records");
+            Label(saved).ShouldBe("Example Records");
             saved.Tag.Copyright.ShouldBe("(P) 2024 Example Records");
             saved.Tag.Composers.ShouldBe(["Ada Composer", "Ben Writer"]);
             Barcode(saved).ShouldBe("0811868319896");
@@ -57,7 +57,7 @@ namespace DeezNET.Tests
 
             using TagLib.File saved = TagLib.File.Create(path);
             saved.Tag.ISRC.ShouldBeNullOrEmpty();
-            saved.Tag.Publisher.ShouldBeNullOrEmpty();
+            Label(saved).ShouldBeNullOrEmpty();
             saved.Tag.Copyright.ShouldBeNullOrEmpty();
             saved.Tag.Composers.ShouldBeEmpty();
             Barcode(saved).ShouldBeNull();
@@ -91,6 +91,12 @@ namespace DeezNET.Tests
 
             using TagLib.File saved = TagLib.File.Create(path);
             Barcode(saved).ShouldBe("811868319896");
+        }
+
+        // a FLAC's label is in LABEL, which Lidarr and Picard read, not where TagLib's Publisher puts it
+        private static string? Label(TagLib.File file)
+        {
+            return file.GetTag(TagLib.TagTypes.Xiph, false) is TagLib.Ogg.XiphComment xiph ? xiph.GetFirstField("LABEL") : file.Tag.Publisher;
         }
 
         private static string? Barcode(TagLib.File file)

@@ -8,7 +8,7 @@ using Shouldly;
 
 namespace DeezNET.Tests
 {
-    // what the gateway client does when a request fails on the network, and when Deezer answers with a replacement
+    // what the gateway client does when a request fails on the network
     public class GatewayRetryTests
     {
         private const string TRACK = """{"error":[],"results":{"DATA":{"SNG_ID":"1","TRACK_TOKEN":"token1"}}}""";
@@ -37,16 +37,17 @@ namespace DeezNET.Tests
             JToken page = await GatewayFor(deezer).GetTrackPage(1);
 
             page["DATA"]!["SNG_ID"]!.ToString().ShouldBe("1");
+            deezer.Calls.ShouldBe(2);
         }
 
         [Fact]
-        public async Task AConnectionThatStaysDownIsReportedAfterThreeRequests()
+        public async Task AConnectionThatStaysDownIsReportedAfterTwoRequests()
         {
             ScriptedGateway deezer = new(_ => throw new HttpRequestException("Connection reset"));
 
             await Should.ThrowAsync<HttpRequestException>(() => GatewayFor(deezer).GetTrackPage(1));
 
-            deezer.Calls.ShouldBe(3);
+            deezer.Calls.ShouldBe(2);
         }
 
         [Fact]
@@ -84,62 +85,20 @@ namespace DeezNET.Tests
             deezer.Calls.ShouldBe(1);
         }
 
-        [Fact]
-        public async Task AReplacementDeezerNamesIsAskedFor()
-        {
-            ScriptedGateway deezer = new(
-                _ => Ok("""{"error":{"DATA_ERROR":"Track replaced"},"results":{},"payload":{"FALLBACK":{"SNG_ID":"2"}}}"""),
-                _ => Ok("""{"error":[],"results":{"DATA":{"SNG_ID":"2","TRACK_TOKEN":"token2"}}}"""));
-
-            JToken page = await GatewayFor(deezer).GetTrackPage(1);
-
-            page["DATA"]!["SNG_ID"]!.ToString().ShouldBe("2");
-            deezer.Bodies.Select(b => JObject.Parse(b)["SNG_ID"]!.ToString()).ShouldBe(["1", "2"]);
-        }
-
-        [Fact]
-        public async Task AReplacementOfAReplacementIsNotFollowed()
-        {
-            ScriptedGateway deezer = new(_ => Ok("""{"error":{"DATA_ERROR":"Track replaced"},"results":{},"payload":{"FALLBACK":{"SNG_ID":"2"}}}"""));
-
-            await Should.ThrowAsync<InvalidIDException>(() => GatewayFor(deezer).GetTrackPage(1));
-
-            deezer.Calls.ShouldBe(2);
-        }
-
         [Theory]
         [InlineData("""{"error":{"DATA_ERROR":"gone"},"results":{}}""")]
         [InlineData("""{"error":{"DATA_ERROR":"gone"},"results":{},"payload":null}""")]
         [InlineData("""{"error":{"DATA_ERROR":"gone"},"results":{},"payload":[]}""")]
         [InlineData("""{"error":{"DATA_ERROR":"gone"},"results":{},"payload":{"FALLBACK":[]}}""")]
         [InlineData("""{"error":{"DATA_ERROR":"gone"},"results":{},"payload":{"FALLBACK":{}}}""")]
-        public async Task AnErrorWithoutAReplacementIsReported(string answer)
+        [InlineData("""{"error":{"DATA_ERROR":"gone"},"results":{},"payload":{"FALLBACK":{"SNG_ID":"2"}}}""")]
+        public async Task AnErrorIsReportedWhateverElseTheAnswerCarries(string answer)
         {
             ScriptedGateway deezer = new(_ => Ok(answer));
 
             await Should.ThrowAsync<InvalidIDException>(() => GatewayFor(deezer).GetTrackPage(1));
 
             deezer.Calls.ShouldBe(1);
-        }
-
-        [Fact]
-        public async Task ATrackTheGatewayReplacedIsDecryptedWithTheReplacementsKey()
-        {
-            byte[] plain = new byte[6144 + 5];
-            for (int i = 0; i < plain.Length; i++)
-                plain[i] = (byte)(1 + i % 250);
-
-            ScriptedGateway deezer = new(
-                _ => Ok("""{"error":{"DATA_ERROR":"Track replaced"},"results":{},"payload":{"FALLBACK":{"SNG_ID":"2"}}}"""),
-                _ => Ok("""{"error":[],"results":{"DATA":{"SNG_ID":"2","TRACK_TOKEN":"token2"}}}"""),
-                _ => Ok("""{"error":[],"results":{"checkForm":"fresh","USER":{"USER_ID":1,"OPTIONS":{"license_token":"license"}}}}"""),
-                _ => Ok("""{"data":[{"media":[{"sources":[{"url":"https://cdn.test/media/2"}]}]}]}"""),
-                _ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(TrackFallbackEdgeCaseTests.Encrypt("2", plain)) });
-
-            HttpClient client = new(deezer);
-            Downloader downloader = new(client, new GWApi(client, "arl") { NetworkRetryDelay = TimeSpan.Zero }, new PublicApi(client));
-
-            (await downloader.GetRawTrackBytes(1, Bitrate.MP3_320)).ShouldBe(plain);
         }
 
         [Theory]

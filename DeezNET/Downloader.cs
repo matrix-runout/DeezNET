@@ -259,15 +259,17 @@ public class Downloader
     private async Task<(Stream stream, string blowfishKey, bool isCrypted, long? contentLength)> GetEncryptedTrackData(long trackId, Bitrate bitrate, Bitrate? fallback = null, CancellationToken token = default, TrackLookups? lookups = null)
     {
         // each bitrate looks at the same track pages, so one download reads each of them once
-        lookups ??= new();
+        lookups ??= new(bitrate, fallback);
         Dictionary<long, JToken> pages = lookups.Pages;
         if (!pages.TryGetValue(trackId, out JToken? page))
             pages[trackId] = page = await _gw.GetTrackPage(trackId, token);
 
         // a track Deezer lists no file for at this bitrate has no source either, so the request for one is skipped
+        // The second time through the bitrates only the alternatives are asked: the track and its fallbacks are
+        // already known to have nothing.
         TrackUrls.Datum? data = null;
         bool skipped = HasNoFile(page["DATA"], bitrate);
-        if (!skipped)
+        if (!skipped && !lookups.UseAlternatives)
         {
             TrackUrls urls = await GetTrackUrl(page["DATA"]!["TRACK_TOKEN"]!.ToString(), bitrate, token);
             data = urls.Data?.FirstOrDefault();
@@ -284,7 +286,7 @@ public class Downloader
         HashSet<long> tried = [trackId];
         JToken? current = page["DATA"];
         string? fallbackError = null;
-        while (encryptedUri == null && tried.Count <= MAX_TRACK_FALLBACKS && GetFallbackId(current) is { } fallbackId && tried.Add(fallbackId))
+        while (encryptedUri == null && !lookups.UseAlternatives && tried.Count <= MAX_TRACK_FALLBACKS && GetFallbackId(current) is { } fallbackId && tried.Add(fallbackId))
         {
             try
             {
@@ -316,8 +318,10 @@ public class Downloader
         }
 
         // The same recording is often on another release of the album, such as a reissue or a deluxe edition. Deezer
-        // lists those albums with the track, and the track on one of them with the same ISRC is the same audio.
-        if (encryptedUri == null)
+        // lists those albums with the track, and the track on one of them with the same ISRC is the same audio. They
+        // are only looked at once every bitrate has failed, so a track that is merely missing at the requested
+        // bitrate costs no more requests than before.
+        if (lookups.UseAlternatives)
         {
             foreach (long alternativeId in await GetAlternativeIds(trackId, page, lookups, token))
             {
@@ -331,7 +335,7 @@ public class Downloader
 
                     JObject? alternative = (alternativePage as JObject)?["DATA"] as JObject;
                     string? alternativeToken = alternative?["TRACK_TOKEN"]?.ToString();
-                    if (string.IsNullOrEmpty(alternativeToken) || HasNoFile(alternative, bitrate))
+                    if (string.IsNullOrEmpty(alternativeToken) || HasNoFile(alternative, bitrate) || !IsSameLength(page["DATA"], alternative))
                         continue;
 
                     TrackUrls alternativeUrls = await GetTrackUrl(alternativeToken, bitrate, token);
@@ -364,7 +368,19 @@ public class Downloader
             if (skipped && fallbackError != null)
                 reason += $" A replacement for it failed: {fallbackError}";
 
-            throw new NoSourcesAvailableException($"Track ID {trackId} has no available media sources for bitrate {bitrate}.{reason}");
+            NoSourcesAvailableException failure = new($"Track ID {trackId} has no available media sources for bitrate {bitrate}.{reason}");
+            if (lookups.UseAlternatives)
+                throw lookups.Failure ?? failure;
+
+            // nothing at any bitrate: go through them once more for the same recording on another album
+            if (GetAlternativeAlbumIds(page).Any())
+            {
+                lookups.Failure = failure;
+                lookups.UseAlternatives = true;
+                return await GetEncryptedTrackData(trackId, lookups.Bitrate, lookups.Fallback, token, lookups);
+            }
+
+            throw failure;
         }
 
         // stream the body instead of buffering it; with the default option HttpClient.Timeout (100 seconds) covers the
@@ -382,7 +398,8 @@ public class Downloader
             if (sourceId != trackId && fallback != null)
                 return await GetEncryptedTrackData(trackId, fallback.Value, GetNextFallback(bitrate, fallback.Value), token, lookups);
 
-            throw new APIException($"The Deezer CDN returned {(int)response.StatusCode} {response.ReasonPhrase} for track ID {trackId} at bitrate {bitrate}.");
+            string served = sourceId != trackId ? $" (served as track ID {sourceId})" : "";
+            throw new APIException($"The Deezer CDN returned {(int)response.StatusCode} {response.ReasonPhrase} for track ID {trackId}{served} at bitrate {bitrate}.");
         }
 
         Stream stream = await response.Content.ReadAsStreamAsync(token);
@@ -403,10 +420,27 @@ public class Downloader
     private const int MAX_ALTERNATIVE_ALBUMS = 3;
 
     // what one download has read from Deezer, kept so the lower bitrates don't ask for it again
-    private sealed class TrackLookups
+    private sealed class TrackLookups(Bitrate bitrate, Bitrate? fallback)
     {
+        // what the download was asked for, to start again from for the alternatives
+        public Bitrate Bitrate { get; } = bitrate;
+        public Bitrate? Fallback { get; } = fallback;
+
         public Dictionary<long, JToken> Pages { get; } = [];
         public List<long>? Alternatives { get; set; }
+
+        // set once the track and its fallbacks have nothing at any bitrate; Failure is what that ended with
+        public bool UseAlternatives { get; set; }
+        public NoSourcesAvailableException? Failure { get; set; }
+    }
+
+    // Labels reuse an ISRC for a different edit of a recording now and then. A track whose length is more than two
+    // seconds off is not the same audio; one without a readable length is given the benefit of the doubt.
+    internal static bool IsSameLength(JToken? data, JToken? alternative)
+    {
+        return !long.TryParse((data as JObject)?["DURATION"]?.ToString(), out long length)
+            || !long.TryParse((alternative as JObject)?["DURATION"]?.ToString(), out long other)
+            || Math.Abs(length - other) <= 2;
     }
 
     // The IDs of the same recording on the track's alternative albums: the tracks there with the track's ISRC. Empty
@@ -751,8 +785,14 @@ public class Downloader
         if (Text(trackData, "ISRC") is { } isrc)
             track.Tag.ISRC = isrc;
 
+        // In a FLAC, TagLib writes Publisher as ORGANIZATION, and Lidarr and MusicBrainz Picard read LABEL
         if (Text(albumData, "LABEL_NAME") is { } label)
-            track.Tag.Publisher = label;
+        {
+            if (track.GetTag(TagLib.TagTypes.Xiph, track is TagLib.Flac.File) is TagLib.Ogg.XiphComment comment)
+                comment.SetField("LABEL", label);
+            else
+                track.Tag.Publisher = label;
+        }
 
         if ((Text(trackData, "COPYRIGHT") ?? Text(albumData, "COPYRIGHT")) is { } copyright)
             track.Tag.Copyright = copyright;
@@ -766,7 +806,7 @@ public class Downloader
         if (composers is { Length: > 0 })
             track.Tag.Composers = composers;
 
-        // TagLib has no barcode property; BARCODE is the field name MusicBrainz Picard and Lidarr read in both formats
+        // TagLib has no barcode property; BARCODE is the field name MusicBrainz Picard uses in both formats
         if (Text(albumData, "UPC") is { } barcode)
         {
             if (track.GetTag(TagLib.TagTypes.Xiph, track is TagLib.Flac.File) is TagLib.Ogg.XiphComment xiph)

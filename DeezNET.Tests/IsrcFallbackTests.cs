@@ -114,6 +114,63 @@ namespace DeezNET.Tests
         }
 
         [Fact]
+        public async Task OtherAlbumsAreOnlyReadOnceEveryBitrateHasFailed()
+        {
+            FakeDeezer deezer = new();
+            deezer.AddTrack(1, isrc: "GBABC2400001", audio: "lower", alternativeAlbums: [20], onlyAt: Bitrate.MP3_128);
+            deezer.AddTrack(2, isrc: "GBABC2400001", audio: "reissue");
+            deezer.AddAlbum(20, (2, "GBABC2400001"));
+
+            byte[] audio = await DownloaderFor(deezer).GetRawTrackBytes(1, Bitrate.FLAC, Bitrate.MP3_320);
+
+            Encoding.UTF8.GetString(audio).ShouldBe("lower");
+            deezer.AlbumCalls.ShouldBeEmpty();
+            deezer.PageCalls.ShouldBe([1]);
+        }
+
+        [Fact]
+        public async Task TheAlternativeIsAskedForAtTheRequestedBitrateFirst()
+        {
+            FakeDeezer deezer = new();
+            deezer.AddTrack(1, isrc: "GBABC2400001", alternativeAlbums: [20]);
+            deezer.AddTrack(2, isrc: "GBABC2400001", audio: "reissue");
+            deezer.AddAlbum(20, (2, "GBABC2400001"));
+
+            await DownloaderFor(deezer).GetRawTrackBytes(1, Bitrate.FLAC, Bitrate.MP3_320);
+
+            deezer.MediaCalls.ShouldBe([(1, "FLAC"), (1, "MP3_320"), (1, "MP3_128"), (2, "FLAC")]);
+        }
+
+        [Fact]
+        public async Task AnAlternativeOfADifferentLengthIsNotTheSameRecording()
+        {
+            FakeDeezer deezer = new();
+            deezer.AddTrack(1, isrc: "GBABC2400001", alternativeAlbums: [20]);
+            deezer.AddTrack(2, isrc: "GBABC2400001", audio: "radio edit");
+            deezer.AddAlbum(20, (2, "GBABC2400001"));
+            deezer.Durations[1] = 240;
+            deezer.Durations[2] = 195;
+
+            await Should.ThrowAsync<NoSourcesAvailableException>(() => DownloaderFor(deezer).GetRawTrackBytes(1, Bitrate.MP3_320));
+
+            deezer.MediaCalls.ShouldBe([(1, "MP3_320")]);
+        }
+
+        [Theory]
+        [InlineData("240", "240", true)]
+        [InlineData("240", "242", true)]
+        [InlineData("240", "238", true)]
+        [InlineData("240", "243", false)]
+        [InlineData("240", "195", false)]
+        [InlineData("240", null, true)]
+        [InlineData(null, "240", true)]
+        [InlineData("soon", "240", true)]
+        public void ALengthWithinTwoSecondsIsTheSameRecording(string? length, string? other, bool expected)
+        {
+            Downloader.IsSameLength(new JObject { ["DURATION"] = length }, new JObject { ["DURATION"] = other }).ShouldBe(expected);
+        }
+
+        [Fact]
         public async Task ATrackWithoutAnIsrcDoesNotLookAtOtherAlbums()
         {
             FakeDeezer deezer = new();
@@ -192,6 +249,8 @@ namespace DeezNET.Tests
 
             public List<long> PageCalls { get; } = [];
             public List<long> AlbumCalls { get; } = [];
+            public List<(long id, string format)> MediaCalls { get; } = [];
+            public Dictionary<long, int> Durations { get; } = [];
 
             public void AddTrack(long id, string? isrc = null, string? audio = null, long? fallback = null, long[]? alternativeAlbums = null, Bitrate? onlyAt = null) => _tracks[id] = (audio, isrc, fallback, alternativeAlbums ?? [], onlyAt);
 
@@ -212,6 +271,7 @@ namespace DeezNET.Tests
                     long id = long.Parse(media["track_tokens"]![0]!.ToString()["token".Length..]);
                     string format = media["media"]![0]!["formats"]![0]!["format"]!.ToString();
                     var track = _tracks[id];
+                    MediaCalls.Add((id, format));
 
                     return track.audio != null && (track.onlyAt == null || track.onlyAt.ToString() == format)
                         ? Json($$"""{"data":[{"media":[{"sources":[{"url":"https://cdn.test/{{id}}"}]}]}]}""")
@@ -237,6 +297,8 @@ namespace DeezNET.Tests
                     };
                     if (track.isrc != null)
                         data["ISRC"] = track.isrc;
+                    if (Durations.TryGetValue(id, out int duration))
+                        data["DURATION"] = duration.ToString();
 
                     JObject results = new()
                     {
