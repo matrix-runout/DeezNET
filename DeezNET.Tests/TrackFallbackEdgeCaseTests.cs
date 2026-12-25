@@ -105,7 +105,7 @@ namespace DeezNET.Tests
             deezer.Cdn["/media/1"] = Encrypt("1", plain);
 
             (await DownloaderFor(deezer).GetRawTrackBytes(1, Bitrate.MP3_320, Bitrate.MP3_128)).ShouldBe(plain);
-            deezer.PageCalls.ShouldBe([1, 2, 1]);
+            deezer.PageCalls.ShouldBe([1, 2]);
         }
 
         [Fact]
@@ -133,8 +133,8 @@ namespace DeezNET.Tests
 
             await Should.ThrowAsync<NoSourcesAvailableException>(() => DownloaderFor(deezer).GetRawTrackBytes(1, Bitrate.FLAC, Bitrate.MP3_320));
 
-            deezer.PageCalls.ShouldBe([1, 2, 3, 4, 1, 2, 3, 4]);
-            deezer.MediaCalls.Count.ShouldBe(8);
+            deezer.PageCalls.ShouldBe([1, 2, 3, 4]);
+            deezer.MediaCalls.Count.ShouldBe(12);
         }
 
         // A fallback page in a shape the code does not expect should count as "no fallback", like a page Deezer can't show.

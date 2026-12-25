@@ -40,7 +40,7 @@ public class Downloader
     /// </summary>
     /// <param name="trackId">The track ID to download.</param>
     /// <param name="bitrate">The preferred bitrate to download.</param>
-    /// <param name="fallback">The secondary bitrate choice if the preferred is unavailable.</param>
+    /// <param name="fallback">The secondary bitrate choice if the preferred is unavailable. When that is unavailable too, the bitrates below it are tried.</param>
     /// <param name="token">Cancels the operation.</param>
     /// <returns>The raw track data as a stream.</returns>
     public async Task<Stream> GetRawTrackStream(long trackId, Bitrate bitrate, Bitrate? fallback = null, CancellationToken token = default)
@@ -63,7 +63,7 @@ public class Downloader
     /// </summary>
     /// <param name="trackId">The track ID to download.</param>
     /// <param name="bitrate">The preferred bitrate to download.</param>
-    /// <param name="fallback">The secondary bitrate choice if the preferred is unavailable.</param>
+    /// <param name="fallback">The secondary bitrate choice if the preferred is unavailable. When that is unavailable too, the bitrates below it are tried.</param>
     /// <param name="token">Cancels the operation.</param>
     /// <returns>The raw track data.</returns>
     public async Task<byte[]> GetRawTrackBytes(long trackId, Bitrate bitrate, Bitrate? fallback = null, CancellationToken token = default)
@@ -78,7 +78,7 @@ public class Downloader
     /// <param name="trackId">The track ID to download.</param>
     /// <param name="trackPath">The path to write the track to.</param>
     /// <param name="bitrate">The preferred bitrate to download.</param>
-    /// <param name="fallback">The secondary bitrate choice if the preferred is unavailable.</param>
+    /// <param name="fallback">The secondary bitrate choice if the preferred is unavailable. When that is unavailable too, the bitrates below it are tried.</param>
     /// <param name="token">Cancels the operation.</param>
     public async Task WriteRawTrackToFile(long trackId, string trackPath, Bitrate bitrate, Bitrate? fallback = null, CancellationToken token = default)
     {
@@ -256,12 +256,21 @@ public class Downloader
         return string.Format(CDN_TEMPLATE, id, resolution);
     }
 
-    private async Task<(Stream stream, string blowfishKey, bool isCrypted, long? contentLength)> GetEncryptedTrackData(long trackId, Bitrate bitrate, Bitrate? fallback = null, CancellationToken token = default)
+    private async Task<(Stream stream, string blowfishKey, bool isCrypted, long? contentLength)> GetEncryptedTrackData(long trackId, Bitrate bitrate, Bitrate? fallback = null, CancellationToken token = default, Dictionary<long, JToken>? pages = null)
     {
-        JToken page = await _gw.GetTrackPage(trackId, token);
-        TrackUrls urls = await GetTrackUrl(page["DATA"]!["TRACK_TOKEN"]!.ToString(), bitrate, token);
+        // each bitrate looks at the same track pages, so one download reads each of them once
+        pages ??= [];
+        if (!pages.TryGetValue(trackId, out JToken? page))
+            pages[trackId] = page = await _gw.GetTrackPage(trackId, token);
 
-        TrackUrls.Datum? data = urls.Data?.FirstOrDefault();
+        // a track Deezer lists no file for at this bitrate has no source either, so the request for one is skipped
+        TrackUrls.Datum? data = null;
+        if (!HasNoFile(page["DATA"], bitrate))
+        {
+            TrackUrls urls = await GetTrackUrl(page["DATA"]!["TRACK_TOKEN"]!.ToString(), bitrate, token);
+            data = urls.Data?.FirstOrDefault();
+        }
+
         Uri? encryptedUri = data?.Media?.FirstOrDefault()?.Sources?.FirstOrDefault()?.Url;
 
         // The ID the audio is served under, which is also the one its Blowfish key is made from.
@@ -275,10 +284,17 @@ public class Downloader
         {
             try
             {
-                current = (await _gw.GetTrackPage(fallbackId, token) as JObject)?["DATA"] as JObject;
+                if (!pages.TryGetValue(fallbackId, out JToken? fallbackPage))
+                    pages[fallbackId] = fallbackPage = await _gw.GetTrackPage(fallbackId, token);
+
+                current = (fallbackPage as JObject)?["DATA"] as JObject;
                 string? fallbackToken = current?["TRACK_TOKEN"]?.ToString();
                 if (string.IsNullOrEmpty(fallbackToken))
                     break;
+
+                // nothing to ask for at this bitrate, but its own fallback may have a file
+                if (HasNoFile(current, bitrate))
+                    continue;
 
                 TrackUrls fallbackUrls = await GetTrackUrl(fallbackToken, bitrate, token);
                 encryptedUri = fallbackUrls.Data?.FirstOrDefault()?.Media?.FirstOrDefault()?.Sources?.FirstOrDefault()?.Url;
@@ -296,11 +312,12 @@ public class Downloader
         if (encryptedUri == null)
         {
             if (fallback != null)
-                return await GetEncryptedTrackData(trackId, fallback.Value, token: token);
+                return await GetEncryptedTrackData(trackId, fallback.Value, GetNextFallback(bitrate, fallback.Value), token, pages);
 
             // deezer explains why a track has no sources (rights, region) in a per-track error
             TrackUrls.Error? error = data?.Errors?.FirstOrDefault();
-            string reason = error != null ? $" Deezer returned error {error.Code}: {error.Message}" : "";
+            string reason = error != null ? $" Deezer returned error {error.Code}: {error.Message}"
+                : data == null ? " Deezer lists no file for it at this bitrate." : "";
             throw new NoSourcesAvailableException($"Track ID {trackId} has no available media sources for bitrate {bitrate}.{reason}");
         }
 
@@ -317,7 +334,7 @@ public class Downloader
 
             // a fallback the CDN refuses is no better than one with no source, so the lower bitrate still gets its turn
             if (sourceId != trackId && fallback != null)
-                return await GetEncryptedTrackData(trackId, fallback.Value, token: token);
+                return await GetEncryptedTrackData(trackId, fallback.Value, GetNextFallback(bitrate, fallback.Value), token, pages);
 
             throw new APIException($"The Deezer CDN returned {(int)response.StatusCode} {response.ReasonPhrase} for track ID {trackId} at bitrate {bitrate}.");
         }
@@ -331,9 +348,24 @@ public class Downloader
         return (stream, blowfishKey, isCrypted, response.Content.Headers.ContentLength);
     }
 
-    // How many replacement tracks to try for one track. Each costs two requests, and the lower bitrate walks the
-    // chain again, because a track can have a source at one bitrate and not at another.
+    // How many replacement tracks to try for one track. Each costs a request for its page and one for its source at
+    // each bitrate, because a track can have a source at one bitrate and not at another.
     private const int MAX_TRACK_FALLBACKS = 3;
+
+    // What to try when the fallback bitrate has nothing either: the bitrates below it, so a FLAC download that falls
+    // back to MP3 320 goes on to MP3 128. Null when nothing lower is left, or when the next one down was tried first.
+    internal static Bitrate? GetNextFallback(Bitrate tried, Bitrate fallback)
+    {
+        return fallback == Bitrate.MP3_320 && tried != Bitrate.MP3_128 ? Bitrate.MP3_128 : null;
+    }
+
+    // True only when a track page's DATA gives the size of the file at this bitrate and it is 0. A page without the
+    // field, or with one that can't be read, says nothing about the file.
+    internal static bool HasNoFile(JToken? data, Bitrate bitrate)
+    {
+        string? size = (data as JObject)?[$"FILESIZE_{bitrate}"]?.ToString();
+        return long.TryParse(size, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long value) && value == 0;
+    }
 
     // the ID of the track Deezer serves in place of this one, from a track page's DATA; null when there is none
     internal static long? GetFallbackId(JToken? data)
