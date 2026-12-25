@@ -104,6 +104,7 @@ namespace DeezNET.Tests
             byte[] audio = await DownloaderFor(deezer).GetRawTrackBytes(1, Bitrate.MP3_320, Bitrate.MP3_128);
 
             Encoding.UTF8.GetString(audio).ShouldBe("lower");
+            deezer.PageCalls.ShouldBe([1, 2, 1, 2]);
         }
 
         [Theory]

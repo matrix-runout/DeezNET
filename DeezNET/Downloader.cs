@@ -270,26 +270,26 @@ public class Downloader
         // Deezer points a track it no longer serves at the same recording under another ID, usually after a label
         // delivered the release again. The app plays that one instead. A fallback can have a fallback of its own.
         HashSet<long> tried = [trackId];
-        while (encryptedUri == null && tried.Count <= MAX_TRACK_FALLBACKS && GetFallbackId(page["DATA"]) is { } fallbackId && tried.Add(fallbackId))
+        JToken? current = page["DATA"];
+        while (encryptedUri == null && tried.Count <= MAX_TRACK_FALLBACKS && GetFallbackId(current) is { } fallbackId && tried.Add(fallbackId))
         {
-            string? fallbackToken;
             try
             {
-                page = await _gw.GetTrackPage(fallbackId, token);
-                fallbackToken = page["DATA"]?["TRACK_TOKEN"]?.ToString();
+                current = (await _gw.GetTrackPage(fallbackId, token) as JObject)?["DATA"] as JObject;
+                string? fallbackToken = current?["TRACK_TOKEN"]?.ToString();
+                if (string.IsNullOrEmpty(fallbackToken))
+                    break;
+
+                TrackUrls fallbackUrls = await GetTrackUrl(fallbackToken, bitrate, token);
+                encryptedUri = fallbackUrls.Data?.FirstOrDefault()?.Media?.FirstOrDefault()?.Sources?.FirstOrDefault()?.Url;
+                sourceId = fallbackId;
             }
             catch (Exception e) when (e is APIException or InvalidIDException)
             {
-                // a fallback Deezer can't show is the same as none; report the original track's error
+                // A fallback Deezer can't show or serve is the same as none: report the original track's error, after
+                // the lower bitrate has had its turn. A rejected ARL and a cancellation still propagate.
                 break;
             }
-
-            if (string.IsNullOrEmpty(fallbackToken))
-                break;
-
-            TrackUrls fallbackUrls = await GetTrackUrl(fallbackToken, bitrate, token);
-            encryptedUri = fallbackUrls.Data?.FirstOrDefault()?.Media?.FirstOrDefault()?.Sources?.FirstOrDefault()?.Url;
-            sourceId = fallbackId;
         }
 
         if (encryptedUri == null)
@@ -325,14 +325,15 @@ public class Downloader
         return (stream, blowfishKey, isCrypted, response.Content.Headers.ContentLength);
     }
 
-    // how many replacement tracks to try for one track; each costs two requests
+    // How many replacement tracks to try for one track. Each costs two requests, and the lower bitrate walks the
+    // chain again, because a track can have a source at one bitrate and not at another.
     private const int MAX_TRACK_FALLBACKS = 3;
 
     // the ID of the track Deezer serves in place of this one, from a track page's DATA; null when there is none
     internal static long? GetFallbackId(JToken? data)
     {
         // FALLBACK is an object when set, and can be an empty array when not
-        string? id = (data?["FALLBACK"] as JObject)?["SNG_ID"]?.ToString();
+        string? id = ((data as JObject)?["FALLBACK"] as JObject)?["SNG_ID"]?.ToString();
         return long.TryParse(id, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long value) && value > 0 ? value : null;
     }
 
