@@ -263,6 +263,35 @@ public class Downloader
 
         TrackUrls.Datum? data = urls.Data?.FirstOrDefault();
         Uri? encryptedUri = data?.Media?.FirstOrDefault()?.Sources?.FirstOrDefault()?.Url;
+
+        // The ID the audio is served under, which is also the one its Blowfish key is made from.
+        long sourceId = trackId;
+
+        // Deezer points a track it no longer serves at the same recording under another ID, usually after a label
+        // delivered the release again. The app plays that one instead. A fallback can have a fallback of its own.
+        HashSet<long> tried = [trackId];
+        while (encryptedUri == null && tried.Count <= MAX_TRACK_FALLBACKS && GetFallbackId(page["DATA"]) is { } fallbackId && tried.Add(fallbackId))
+        {
+            string? fallbackToken;
+            try
+            {
+                page = await _gw.GetTrackPage(fallbackId, token);
+                fallbackToken = page["DATA"]?["TRACK_TOKEN"]?.ToString();
+            }
+            catch (Exception e) when (e is APIException or InvalidIDException)
+            {
+                // a fallback Deezer can't show is the same as none; report the original track's error
+                break;
+            }
+
+            if (string.IsNullOrEmpty(fallbackToken))
+                break;
+
+            TrackUrls fallbackUrls = await GetTrackUrl(fallbackToken, bitrate, token);
+            encryptedUri = fallbackUrls.Data?.FirstOrDefault()?.Media?.FirstOrDefault()?.Sources?.FirstOrDefault()?.Url;
+            sourceId = fallbackId;
+        }
+
         if (encryptedUri == null)
         {
             if (fallback != null)
@@ -289,11 +318,22 @@ public class Downloader
 
         Stream stream = await response.Content.ReadAsStreamAsync(token);
 
-        string blowfishKey = Decryption.GenerateBlowfishKey(trackId.ToString());
+        string blowfishKey = Decryption.GenerateBlowfishKey(sourceId.ToString());
         bool isCrypted = encryptedUri.ToString().Contains("/mobile/") || encryptedUri.ToString().Contains("/media/");
 
         // null when the CDN sends no Content-Length (a chunked response), which skips the completeness check
         return (stream, blowfishKey, isCrypted, response.Content.Headers.ContentLength);
+    }
+
+    // how many replacement tracks to try for one track; each costs two requests
+    private const int MAX_TRACK_FALLBACKS = 3;
+
+    // the ID of the track Deezer serves in place of this one, from a track page's DATA; null when there is none
+    internal static long? GetFallbackId(JToken? data)
+    {
+        // FALLBACK is an object when set, and can be an empty array when not
+        string? id = (data?["FALLBACK"] as JObject)?["SNG_ID"]?.ToString();
+        return long.TryParse(id, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long value) && value > 0 ? value : null;
     }
 
     private async Task<TrackUrls> GetTrackUrl(string token, Bitrate bitrate, CancellationToken cancelToken = default, bool isRetry = false)
