@@ -256,10 +256,11 @@ public class Downloader
         return string.Format(CDN_TEMPLATE, id, resolution);
     }
 
-    private async Task<(Stream stream, string blowfishKey, bool isCrypted, long? contentLength)> GetEncryptedTrackData(long trackId, Bitrate bitrate, Bitrate? fallback = null, CancellationToken token = default, Dictionary<long, JToken>? pages = null)
+    private async Task<(Stream stream, string blowfishKey, bool isCrypted, long? contentLength)> GetEncryptedTrackData(long trackId, Bitrate bitrate, Bitrate? fallback = null, CancellationToken token = default, TrackLookups? lookups = null)
     {
         // each bitrate looks at the same track pages, so one download reads each of them once
-        pages ??= [];
+        lookups ??= new();
+        Dictionary<long, JToken> pages = lookups.Pages;
         if (!pages.TryGetValue(trackId, out JToken? page))
             pages[trackId] = page = await _gw.GetTrackPage(trackId, token);
 
@@ -274,8 +275,9 @@ public class Downloader
 
         Uri? encryptedUri = data?.Media?.FirstOrDefault()?.Sources?.FirstOrDefault()?.Url;
 
-        // The ID the audio is served under, which is also the one its Blowfish key is made from.
-        long sourceId = trackId;
+        // The ID the audio is served under, which is also the one its Blowfish key is made from. It is the page's own ID,
+        // because the gateway can answer a request for a replaced track with the page of its replacement.
+        long sourceId = GetServedId(page["DATA"], trackId);
 
         // Deezer points a track it no longer serves at the same recording under another ID, usually after a label
         // delivered the release again. The app plays that one instead. A fallback can have a fallback of its own.
@@ -300,7 +302,7 @@ public class Downloader
 
                 TrackUrls fallbackUrls = await GetTrackUrl(fallbackToken, bitrate, token);
                 encryptedUri = fallbackUrls.Data?.FirstOrDefault()?.Media?.FirstOrDefault()?.Sources?.FirstOrDefault()?.Url;
-                sourceId = fallbackId;
+                sourceId = GetServedId(current, fallbackId);
             }
             catch (Exception e) when (e is APIException or InvalidIDException or JsonException)
             {
@@ -313,10 +315,45 @@ public class Downloader
             }
         }
 
+        // The same recording is often on another release of the album, such as a reissue or a deluxe edition. Deezer
+        // lists those albums with the track, and the track on one of them with the same ISRC is the same audio.
+        if (encryptedUri == null)
+        {
+            foreach (long alternativeId in await GetAlternativeIds(trackId, page, lookups, token))
+            {
+                if (!tried.Add(alternativeId))
+                    continue;
+
+                try
+                {
+                    if (!pages.TryGetValue(alternativeId, out JToken? alternativePage))
+                        pages[alternativeId] = alternativePage = await _gw.GetTrackPage(alternativeId, token);
+
+                    JObject? alternative = (alternativePage as JObject)?["DATA"] as JObject;
+                    string? alternativeToken = alternative?["TRACK_TOKEN"]?.ToString();
+                    if (string.IsNullOrEmpty(alternativeToken) || HasNoFile(alternative, bitrate))
+                        continue;
+
+                    TrackUrls alternativeUrls = await GetTrackUrl(alternativeToken, bitrate, token);
+                    encryptedUri = alternativeUrls.Data?.FirstOrDefault()?.Media?.FirstOrDefault()?.Sources?.FirstOrDefault()?.Url;
+                    if (encryptedUri != null)
+                    {
+                        sourceId = GetServedId(alternative, alternativeId);
+                        break;
+                    }
+                }
+                catch (Exception e) when (e is APIException or InvalidIDException or JsonException)
+                {
+                    // one alternative Deezer can't show or serve leaves the others, and the lower bitrate, their turn
+                    fallbackError ??= e.Message;
+                }
+            }
+        }
+
         if (encryptedUri == null)
         {
             if (fallback != null)
-                return await GetEncryptedTrackData(trackId, fallback.Value, GetNextFallback(bitrate, fallback.Value), token, pages);
+                return await GetEncryptedTrackData(trackId, fallback.Value, GetNextFallback(bitrate, fallback.Value), token, lookups);
 
             // deezer explains why a track has no sources (rights, region) in a per-track error
             TrackUrls.Error? error = data?.Errors?.FirstOrDefault();
@@ -325,7 +362,7 @@ public class Downloader
 
             // with the track's own request skipped, a failing fallback is the only thing Deezer was asked
             if (skipped && fallbackError != null)
-                reason += $" Its fallback failed: {fallbackError}";
+                reason += $" A replacement for it failed: {fallbackError}";
 
             throw new NoSourcesAvailableException($"Track ID {trackId} has no available media sources for bitrate {bitrate}.{reason}");
         }
@@ -341,9 +378,9 @@ public class Downloader
         {
             response.Dispose();
 
-            // a fallback the CDN refuses is no better than one with no source, so the lower bitrate still gets its turn
+            // a replacement the CDN refuses is no better than one with no source, so the lower bitrate still gets its turn
             if (sourceId != trackId && fallback != null)
-                return await GetEncryptedTrackData(trackId, fallback.Value, GetNextFallback(bitrate, fallback.Value), token, pages);
+                return await GetEncryptedTrackData(trackId, fallback.Value, GetNextFallback(bitrate, fallback.Value), token, lookups);
 
             throw new APIException($"The Deezer CDN returned {(int)response.StatusCode} {response.ReasonPhrase} for track ID {trackId} at bitrate {bitrate}.");
         }
@@ -361,6 +398,91 @@ public class Downloader
     // each bitrate, because a track can have a source at one bitrate and not at another.
     private const int MAX_TRACK_FALLBACKS = 3;
 
+    // How many of a track's alternative albums to look through for the same recording. Each costs a request for the
+    // album, once for the download, and its track is then asked for like a fallback.
+    private const int MAX_ALTERNATIVE_ALBUMS = 3;
+
+    // what one download has read from Deezer, kept so the lower bitrates don't ask for it again
+    private sealed class TrackLookups
+    {
+        public Dictionary<long, JToken> Pages { get; } = [];
+        public List<long>? Alternatives { get; set; }
+    }
+
+    // The IDs of the same recording on the track's alternative albums: the tracks there with the track's ISRC. Empty
+    // when the track has no ISRC or Deezer lists no other album it can be played from.
+    private async Task<List<long>> GetAlternativeIds(long trackId, JToken page, TrackLookups lookups, CancellationToken token)
+    {
+        if (lookups.Alternatives != null)
+            return lookups.Alternatives;
+
+        List<long> ids = [];
+        foreach (long albumId in GetAlternativeAlbumIds(page).Take(MAX_ALTERNATIVE_ALBUMS))
+        {
+            try
+            {
+                if (FindTrackByIsrc(await _gw.GetAlbumPage(albumId, token), page["DATA"]?["ISRC"]?.ToString(), trackId) is { } id && !ids.Contains(id))
+                    ids.Add(id);
+            }
+            catch (Exception e) when (e is APIException or InvalidIDException or JsonException)
+            {
+                // an album Deezer can't show is the same as one without the track
+            }
+        }
+
+        return lookups.Alternatives = ids;
+    }
+
+    // The albums a track page lists under ISRC that the account can play, without the track's own album.
+    internal static IEnumerable<long> GetAlternativeAlbumIds(JToken? page)
+    {
+        if (((page as JObject)?["ISRC"] as JObject)?["data"] is not JArray albums)
+            yield break;
+
+        string? ownAlbum = ((page as JObject)?["DATA"] as JObject)?["ALB_ID"]?.ToString();
+        HashSet<long> seen = [];
+        foreach (JToken album in albums)
+        {
+            JObject? rights = (album as JObject)?["RIGHTS"] as JObject;
+            if (!IsSet(rights?["STREAM_ADS_AVAILABLE"]) && !IsSet(rights?["STREAM_SUB_AVAILABLE"]))
+                continue;
+
+            string? id = (album as JObject)?["ALB_ID"]?.ToString();
+            if (id != ownAlbum && long.TryParse(id, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long value) && value > 0 && seen.Add(value))
+                yield return value;
+        }
+    }
+
+    // the ID of the track on an album page with this ISRC, other than the track that was asked for
+    internal static long? FindTrackByIsrc(JToken? albumPage, string? isrc, long trackId)
+    {
+        if (string.IsNullOrWhiteSpace(isrc) || ((albumPage as JObject)?["SONGS"] as JObject)?["data"] is not JArray songs)
+            return null;
+
+        foreach (JToken song in songs)
+        {
+            if (!string.Equals((song as JObject)?["ISRC"]?.ToString(), isrc, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            if (long.TryParse((song as JObject)?["SNG_ID"]?.ToString(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long id) && id > 0 && id != trackId)
+                return id;
+        }
+
+        return null;
+    }
+
+    // Deezer writes a flag as true, 1 or "1"
+    private static bool IsSet(JToken? flag)
+    {
+        return flag?.Type switch
+        {
+            JTokenType.Boolean => flag.Value<bool>(),
+            JTokenType.Integer => flag.Value<long>() != 0,
+            JTokenType.String => flag.ToString() is "1" or "true",
+            _ => false
+        };
+    }
+
     // What to try when the fallback bitrate has nothing either: the bitrates below it, so a FLAC download that falls
     // back to MP3 320 goes on to MP3 128. Null when nothing lower is left, or when the next one down was tried first.
     internal static Bitrate? GetNextFallback(Bitrate tried, Bitrate fallback)
@@ -374,6 +496,13 @@ public class Downloader
     {
         string? size = (data as JObject)?[$"FILESIZE_{bitrate}"]?.ToString();
         return long.TryParse(size, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long value) && value == 0;
+    }
+
+    // the track ID a track page's DATA is for, or the one that was asked for when the page doesn't say
+    internal static long GetServedId(JToken? data, long asked)
+    {
+        string? id = (data as JObject)?["SNG_ID"]?.ToString();
+        return long.TryParse(id, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long value) && value > 0 ? value : asked;
     }
 
     // the ID of the track Deezer serves in place of this one, from a track page's DATA; null when there is none
@@ -520,6 +649,8 @@ public class Downloader
 
         track.Tag.Lyrics = lyrics;
 
+        ApplyReleaseTags(track, page["DATA"], albumPage["DATA"]);
+
         // MusicBrainz tagging for Lidarr import compatibility.
         // Strategy: use pre-supplied MBIDs from Lidarr's matched album (zero ambiguity),
         // then fall back to MusicBrainz API lookup for standalone downloads.
@@ -611,6 +742,48 @@ public class Downloader
         }
 
         track.Save();
+    }
+
+    // The identifiers and credits Deezer has beyond the basic tags: ISRC, barcode, label, copyright and composers.
+    // Each is written only when Deezer has a value for it.
+    internal static void ApplyReleaseTags(TagLib.File track, JToken? trackData, JToken? albumData)
+    {
+        if (Text(trackData, "ISRC") is { } isrc)
+            track.Tag.ISRC = isrc;
+
+        if (Text(albumData, "LABEL_NAME") is { } label)
+            track.Tag.Publisher = label;
+
+        if ((Text(trackData, "COPYRIGHT") ?? Text(albumData, "COPYRIGHT")) is { } copyright)
+            track.Tag.Copyright = copyright;
+
+        // SNG_CONTRIBUTORS is an object of roles when set, and an empty array when not
+        string[]? composers = (((trackData as JObject)?["SNG_CONTRIBUTORS"] as JObject)?["composer"] as JArray)?
+            .Select(c => c.Type == JTokenType.String ? c.ToString().Trim() : "")
+            .Where(c => c.Length > 0)
+            .Distinct()
+            .ToArray();
+        if (composers is { Length: > 0 })
+            track.Tag.Composers = composers;
+
+        // TagLib has no barcode property; BARCODE is the field name MusicBrainz Picard and Lidarr read in both formats
+        if (Text(albumData, "UPC") is { } barcode)
+        {
+            if (track.GetTag(TagLib.TagTypes.Xiph, track is TagLib.Flac.File) is TagLib.Ogg.XiphComment xiph)
+                xiph.SetField("BARCODE", barcode);
+            else if (track.GetTag(TagLib.TagTypes.Id3v2, true) is TagLib.Id3v2.Tag id3)
+                TagLib.Id3v2.UserTextInformationFrame.Get(id3, "BARCODE", true).Text = [barcode];
+        }
+    }
+
+    private static string? Text(JToken? data, string field)
+    {
+        JToken? value = (data as JObject)?[field];
+        if (value == null || value.Type is not (JTokenType.String or JTokenType.Integer))
+            return null;
+
+        string text = value.ToString().Trim();
+        return text.Length > 0 ? text : null;
     }
 
     // Deezer keeps a track's mix or edit apart from its title: SNG_TITLE "Watch The Sunrise", VERSION "(Axwell Remode)".

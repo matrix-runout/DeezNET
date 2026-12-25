@@ -25,6 +25,10 @@ public class GWApi
     private const string USER_DATA_METHOD = "deezer.getUserData";
     private const int MAX_TOKEN_RETRIES = 1;
     private static readonly TimeSpan TOKEN_RETRY_DELAY = TimeSpan.FromSeconds(2);
+    private const int MAX_NETWORK_RETRIES = 2;
+
+    // the wait before a request that failed on the network is sent again; the second wait is twice as long
+    internal TimeSpan NetworkRetryDelay { get; set; } = TimeSpan.FromSeconds(2);
 
     // one refresh at a time; concurrent downloads that all hit an expired session would otherwise each call
     // deezer.getUserData at once, which is the kind of burst that gets an ARL flagged
@@ -269,7 +273,7 @@ public class GWApi
         ["filter"] = "ALL"
     }, token: token);
 
-    private async Task<JToken> Call(string method, JObject? args = null, Dictionary<string, string>? parameters = null, bool needsArl = false, CancellationToken token = default, int tokenRetries = 0)
+    private async Task<JToken> Call(string method, JObject? args = null, Dictionary<string, string>? parameters = null, bool needsArl = false, CancellationToken token = default, int tokenRetries = 0, int networkRetries = 0, bool redirected = false)
     {
         if (string.IsNullOrEmpty(_arl))
             throw new InvalidARLException("A GWApi method is attempting to be called without being provided an ARL.");
@@ -303,9 +307,24 @@ public class GWApi
         if (needsArl)
             request.Headers.Add("Cookie", "arl=" + _arl);
 
-        using HttpResponseMessage response = await _client.SendAsync(request, token);
+        // A dropped connection or a failing gateway is usually gone a moment later. Only requests that read are sent
+        // again: one that changes a playlist or a favourite may have gone through before the connection failed.
+        bool canRetry = IsRead(method) && networkRetries < MAX_NETWORK_RETRIES;
+        string resp;
+        try
+        {
+            using HttpResponseMessage response = await _client.SendAsync(request, token);
+            if (canRetry && (int)response.StatusCode >= 500)
+                throw new HttpRequestException($"The Deezer gateway returned {(int)response.StatusCode} {response.ReasonPhrase} for {method}.");
 
-        string resp = await response.Content.ReadAsStringAsync(token);
+            resp = await response.Content.ReadAsStringAsync(token);
+        }
+        catch (Exception e) when (canRetry && e is HttpRequestException or IOException)
+        {
+            await Task.Delay(NetworkRetryDelay * (networkRetries + 1), token);
+            return await Call(method, args, parameters, needsArl, token, tokenRetries, networkRetries + 1, redirected);
+        }
+
         JObject json = JObject.Parse(resp);
 
         JToken? error = json["error"];
@@ -324,7 +343,18 @@ public class GWApi
                 if (method != USER_DATA_METHOD)
                     await SetToken(token, staleVersion: tokenVersion);
 
-                return await Call(method, args, parameters, needsArl, token, tokenRetries + 1);
+                return await Call(method, args, parameters, needsArl, token, tokenRetries + 1, networkRetries, redirected);
+            }
+
+            // Deezer answers a request for something it has replaced with an error and the arguments to ask with
+            // instead, such as the ID a track now has. One redirect only, and only for requests that read.
+            if (!redirected && args != null && IsRead(method) && (json["payload"] as JObject)?["FALLBACK"] is JObject replacement && replacement.HasValues)
+            {
+                JObject redirectedArgs = (JObject)args.DeepClone();
+                foreach (JProperty argument in replacement.Properties())
+                    redirectedArgs[argument.Name] = argument.Value.DeepClone();
+
+                return await Call(method, redirectedArgs, parameters, needsArl, token, tokenRetries, networkRetries, true);
             }
 
             if (error["DATA_ERROR"] != null)
@@ -334,5 +364,11 @@ public class GWApi
         }
 
         return json["results"]!;
+    }
+
+    // whether a gateway method only reads: the pages, the get methods and the searches
+    internal static bool IsRead(string method)
+    {
+        return method.Contains(".page", StringComparison.Ordinal) || method.Contains(".get", StringComparison.Ordinal) || method.StartsWith("search.", StringComparison.Ordinal);
     }
 }

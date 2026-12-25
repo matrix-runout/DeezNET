@@ -38,7 +38,7 @@ namespace DeezNET.Tests
 
         private static string Source(string path) => $$"""{"data":[{"media":[{"sources":[{"url":"https://cdn.test/{{path}}"}]}]}]}""";
 
-        private static byte[] Encrypt(string trackId, byte[] plain)
+        internal static byte[] Encrypt(string trackId, byte[] plain)
         {
             byte[] result = (byte[])plain.Clone();
             for (int block = 0; block * 6144 + 2048 <= plain.Length; block++)

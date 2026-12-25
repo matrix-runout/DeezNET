@@ -21,6 +21,10 @@ The main differences from upstream:
 - When Deezer has no source for a track, the downloader follows the track's `FALLBACK` to the same recording under another ID, as the Deezer app does. Labels that deliver a release again leave the old track IDs without sources, and those tracks used to fail with `NoSourcesAvailableException`. It follows up to three fallbacks before it tries the lower bitrate. Tags still come from the track that was asked for.
 - A download with a fallback bitrate goes on to the bitrates below the fallback when that has no source either, so a FLAC download that falls back to MP3 320 ends at MP3 128 instead of failing.
 - The downloader no longer asks for a source at a bitrate when the track page lists that file's size as 0. It moves to the track's fallback or the next bitrate without the request. One download also reads each track page once, not once for each bitrate.
+- When a track has no source and no fallback with one, the downloader looks for the same recording on the other albums Deezer lists the track under, such as a reissue or a deluxe edition, and downloads the track there with the same ISRC. It reads up to three of those albums, once for the download.
+- Gateway requests that read (the pages, the `get` methods and the searches) are sent again, up to twice, after a dropped connection or a 5xx answer. The wait is 2 seconds, then 4. Requests that change a playlist or a favourite are not sent again, and neither is a request that timed out.
+- When the gateway answers a read with an error and a replacement to ask for instead, such as the ID a track now has, the request is made once more with it. A download of a track replaced this way is decrypted with the replacement's key.
+- Tagging writes the ISRC, the barcode (as `BARCODE`), the label, the copyright and the composers when Deezer has them.
 
 ### 1.2.8
 **Fixes**
