@@ -24,7 +24,7 @@ The main differences from upstream:
 - When a track has no source at any bitrate, and neither do its fallbacks, the downloader looks for the same recording on the other albums Deezer lists the track under, such as a reissue or a deluxe edition. It downloads the track there with the same ISRC and the same length, to within two seconds. It reads up to three of those albums, once for the download, and only after every bitrate has failed.
 - Gateway requests that read (the pages, the `get` methods and the searches) are sent again once, after 2 seconds, when the connection drops or the gateway answers with a 5xx. A 5xx that persists is reported as such, not as unreadable JSON. Requests that change a playlist or a favourite are not sent again, and neither is a request that timed out.
 - Tagging writes the ISRC, the barcode (as `BARCODE`), the label (as `LABEL` in a FLAC), the copyright and the composers when Deezer has them.
-- A download that is already below the requested bitrate goes on to the next bitrate when the CDN refuses the file, so a FLAC download refused at MP3 320 still tries MP3 128. A refusal at the requested bitrate is still an error.
+- A download that is already below the requested bitrate goes on to the next bitrate when the CDN answers for the track's file with a 403, 404 or 410, so a FLAC download refused at MP3 320 still tries MP3 128. After the last bitrate it looks for the same recording on the track's other albums. When nothing downloads, the error is the CDN's refusal. A refusal of the track's file at the requested bitrate is still an error, and so is a server error or a 429 at any bitrate.
 - When a track has no file at a bitrate and Deezer refuses its fallback, the error names Deezer's reason for the refusal.
 
 ### 1.2.8
