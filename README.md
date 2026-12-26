@@ -16,6 +16,10 @@ The main differences from upstream:
 
 ## Changelog
 
+### 1.2.9
+**Changes**
+- When Deezer has no source for a track, the downloader follows the track's `FALLBACK` to the same recording under another ID, as the Deezer app does. Labels that deliver a release again leave the old track IDs without sources, and those tracks used to fail with `NoSourcesAvailableException`. It follows up to three fallbacks before it tries the lower bitrate. Tags still come from the track that was asked for.
+
 ### 1.2.8
 **Fixes**
 - Tagging waits at most 10 seconds for an album's genres, then tags the track without them. Deezer is closing its public API to unauthenticated callers in January 2027, and genres are the one thing tagging reads from it. Before, a public API that accepted the connection and never answered failed the tag write after 100 seconds, and a quota error held each track up for 15 seconds. Change the limit with `Downloader.GenreLookupTimeout`.

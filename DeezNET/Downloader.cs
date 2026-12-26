@@ -263,6 +263,36 @@ public class Downloader
 
         TrackUrls.Datum? data = urls.Data?.FirstOrDefault();
         Uri? encryptedUri = data?.Media?.FirstOrDefault()?.Sources?.FirstOrDefault()?.Url;
+
+        // The ID the audio is served under, which is also the one its Blowfish key is made from.
+        long sourceId = trackId;
+
+        // Deezer points a track it no longer serves at the same recording under another ID, usually after a label
+        // delivered the release again. The app plays that one instead. A fallback can have a fallback of its own.
+        HashSet<long> tried = [trackId];
+        JToken? current = page["DATA"];
+        while (encryptedUri == null && tried.Count <= MAX_TRACK_FALLBACKS && GetFallbackId(current) is { } fallbackId && tried.Add(fallbackId))
+        {
+            try
+            {
+                current = (await _gw.GetTrackPage(fallbackId, token) as JObject)?["DATA"] as JObject;
+                string? fallbackToken = current?["TRACK_TOKEN"]?.ToString();
+                if (string.IsNullOrEmpty(fallbackToken))
+                    break;
+
+                TrackUrls fallbackUrls = await GetTrackUrl(fallbackToken, bitrate, token);
+                encryptedUri = fallbackUrls.Data?.FirstOrDefault()?.Media?.FirstOrDefault()?.Sources?.FirstOrDefault()?.Url;
+                sourceId = fallbackId;
+            }
+            catch (Exception e) when (e is APIException or InvalidIDException or JsonException)
+            {
+                // A fallback Deezer can't show or serve, or answers for with an error page, is the same as none: report
+                // the original track's error, after the lower bitrate has had its turn. A rejected ARL and a
+                // cancellation still propagate.
+                break;
+            }
+        }
+
         if (encryptedUri == null)
         {
             if (fallback != null)
@@ -284,16 +314,33 @@ public class Downloader
         if (!response.IsSuccessStatusCode)
         {
             response.Dispose();
+
+            // a fallback the CDN refuses is no better than one with no source, so the lower bitrate still gets its turn
+            if (sourceId != trackId && fallback != null)
+                return await GetEncryptedTrackData(trackId, fallback.Value, token: token);
+
             throw new APIException($"The Deezer CDN returned {(int)response.StatusCode} {response.ReasonPhrase} for track ID {trackId} at bitrate {bitrate}.");
         }
 
         Stream stream = await response.Content.ReadAsStreamAsync(token);
 
-        string blowfishKey = Decryption.GenerateBlowfishKey(trackId.ToString());
+        string blowfishKey = Decryption.GenerateBlowfishKey(sourceId.ToString());
         bool isCrypted = encryptedUri.ToString().Contains("/mobile/") || encryptedUri.ToString().Contains("/media/");
 
         // null when the CDN sends no Content-Length (a chunked response), which skips the completeness check
         return (stream, blowfishKey, isCrypted, response.Content.Headers.ContentLength);
+    }
+
+    // How many replacement tracks to try for one track. Each costs two requests, and the lower bitrate walks the
+    // chain again, because a track can have a source at one bitrate and not at another.
+    private const int MAX_TRACK_FALLBACKS = 3;
+
+    // the ID of the track Deezer serves in place of this one, from a track page's DATA; null when there is none
+    internal static long? GetFallbackId(JToken? data)
+    {
+        // FALLBACK is an object when set, and can be an empty array when not
+        string? id = ((data as JObject)?["FALLBACK"] as JObject)?["SNG_ID"]?.ToString();
+        return long.TryParse(id, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long value) && value > 0 ? value : null;
     }
 
     private async Task<TrackUrls> GetTrackUrl(string token, Bitrate bitrate, CancellationToken cancelToken = default, bool isRetry = false)
