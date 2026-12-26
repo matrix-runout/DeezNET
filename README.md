@@ -19,6 +19,8 @@ The main differences from upstream:
 ### 1.2.9
 **Changes**
 - When Deezer has no source for a track, the downloader follows the track's `FALLBACK` to the same recording under another ID, as the Deezer app does. Labels that deliver a release again leave the old track IDs without sources, and those tracks used to fail with `NoSourcesAvailableException`. It follows up to three fallbacks before it tries the lower bitrate. Tags still come from the track that was asked for.
+- A download with a fallback bitrate goes on to the bitrates below the fallback when that has no source either, so a FLAC download that falls back to MP3 320 ends at MP3 128 instead of failing.
+- The downloader no longer asks for a source at a bitrate when the track page lists that file's size as 0. It moves to the track's fallback or the next bitrate without the request. One download also reads each track page once, not once for each bitrate.
 
 ### 1.2.8
 **Fixes**
