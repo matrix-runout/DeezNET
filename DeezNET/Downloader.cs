@@ -327,11 +327,13 @@ public class Downloader
         // lists those albums with the track, and the track on one of them with the same ISRC is the same audio. They
         // are only looked at once every bitrate has failed, so a track that is merely missing at the requested
         // bitrate costs no more requests than before.
+        long? alternativeUsed = null;
         if (lookups.UseAlternatives)
         {
             foreach (long alternativeId in await GetAlternativeIds(trackId, page, lookups, token))
             {
-                if (!tried.Add(alternativeId))
+                // one that already had nothing at this bitrate, or that the CDN refused, is not asked again
+                if (!tried.Add(alternativeId) || lookups.Spent.Contains((alternativeId, bitrate)))
                     continue;
 
                 try
@@ -344,18 +346,27 @@ public class Downloader
                     if (string.IsNullOrEmpty(alternativeToken) || HasNoFile(alternative, bitrate) || !IsSameLength(page["DATA"], alternative))
                         continue;
 
+                    // two albums can list the track under IDs that are served as the same file
+                    long servedId = GetServedId(alternative, alternativeId);
+                    if (lookups.Spent.Contains((servedId, bitrate)))
+                        continue;
+
                     TrackUrls alternativeUrls = await GetTrackUrl(alternativeToken, bitrate, token);
                     encryptedUri = alternativeUrls.Data?.FirstOrDefault()?.Media?.FirstOrDefault()?.Sources?.FirstOrDefault()?.Url;
                     if (encryptedUri != null)
                     {
-                        sourceId = GetServedId(alternative, alternativeId);
+                        sourceId = servedId;
+                        alternativeUsed = alternativeId;
                         break;
                     }
+
+                    lookups.Spent.Add((alternativeId, bitrate));
                 }
                 catch (Exception e) when (e is APIException or InvalidIDException or JsonException)
                 {
                     // one alternative Deezer can't show or serve leaves the others, and the lower bitrate, their turn
                     fallbackError ??= e.Message;
+                    lookups.Spent.Add((alternativeId, bitrate));
                 }
             }
         }
@@ -378,7 +389,7 @@ public class Downloader
             Exception failure = (Exception?)lookups.CdnFailure
                 ?? new NoSourcesAvailableException($"Track ID {trackId} has no available media sources for bitrate {bitrate}.{reason}");
             if (lookups.UseAlternatives)
-                throw lookups.Failure ?? failure;
+                throw lookups.CdnFailure ?? lookups.Failure ?? failure;
 
             // nothing at any bitrate: go through them once more for the same recording on another album
             if (GetAlternativeAlbumIds(page).Any())
@@ -409,11 +420,19 @@ public class Downloader
             // The track's own file, once the download is already below the bitrate that was asked for and the CDN says
             // the file is not there to be had. A server error or a rate limit is not that: the file may be served on
             // the next try, so it stays an error. So does a refusal at the requested bitrate.
-            bool refusedBelow = bitrate != lookups.Bitrate
-                && response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.NotFound or HttpStatusCode.Gone;
+            bool refused = response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.NotFound or HttpStatusCode.Gone;
+            bool refusedBelow = bitrate != lookups.Bitrate && refused;
+
+            // the same recording on the next album gets its turn at this bitrate before the bitrate below does
+            if (alternativeUsed != null && refused)
+            {
+                lookups.Spent.Add((alternativeUsed.Value, bitrate));
+                lookups.Spent.Add((sourceId, bitrate));
+                return await GetEncryptedTrackData(trackId, bitrate, fallback, token, lookups);
+            }
 
             // a replacement the CDN refuses is no better than one with no source, so the lower bitrate still gets its turn
-            if ((sourceId != trackId || refusedBelow) && fallback != null)
+            if (((sourceId != trackId && refused) || refusedBelow) && fallback != null)
                 return await GetEncryptedTrackData(trackId, fallback.Value, GetNextFallback(bitrate, fallback.Value), token, lookups);
 
             // refused at the last bitrate: the same recording on another album still gets its turn
@@ -457,6 +476,9 @@ public class Downloader
         // set once the track and its fallbacks have nothing at any bitrate; Failure is what that ended with
         public bool UseAlternatives { get; set; }
         public Exception? Failure { get; set; }
+
+        // alternatives that had no source at a bitrate, or whose file the CDN refused
+        public HashSet<(long id, Bitrate bitrate)> Spent { get; } = [];
 
         // the first file the CDN answered for with an error status
         public APIException? CdnFailure { get; set; }
