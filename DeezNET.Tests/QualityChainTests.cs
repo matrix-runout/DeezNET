@@ -163,6 +163,58 @@ namespace DeezNET.Tests
         }
 
         [Fact]
+        public async Task ACdnRefusalBelowTheRequestedBitrateGoesOnToTheNextOne()
+        {
+            FakeDeezer deezer = new() { ListSizes = true };
+            deezer.AddTrack(1, Bitrate.MP3_320, Bitrate.MP3_128);
+            deezer.RefusedByCdn.Add("1/MP3_320");
+
+            byte[] audio = await DownloaderFor(deezer).GetRawTrackBytes(1, Bitrate.FLAC, Bitrate.MP3_320);
+
+            Encoding.UTF8.GetString(audio).ShouldBe("1 MP3_128");
+            deezer.MediaCalls.ShouldBe([(1, "MP3_320"), (1, "MP3_128")]);
+        }
+
+        [Fact]
+        public async Task ACdnRefusalAtTheRequestedBitrateIsStillAnError()
+        {
+            FakeDeezer deezer = new();
+            deezer.AddTrack(1, Bitrate.FLAC, Bitrate.MP3_320);
+            deezer.RefusedByCdn.Add("1/FLAC");
+
+            APIException error = await Should.ThrowAsync<APIException>(() => DownloaderFor(deezer).GetRawTrackBytes(1, Bitrate.FLAC, Bitrate.MP3_320));
+
+            error.Message.ShouldContain("403");
+            deezer.MediaCalls.ShouldBe([(1, "FLAC")]);
+        }
+
+        [Fact]
+        public async Task ACdnRefusalAtTheLastBitrateReportsTheCdnError()
+        {
+            FakeDeezer deezer = new();
+            deezer.AddTrack(1, Bitrate.MP3_128);
+            deezer.RefusedByCdn.Add("1/MP3_128");
+
+            APIException error = await Should.ThrowAsync<APIException>(() => DownloaderFor(deezer).GetRawTrackBytes(1, Bitrate.FLAC, Bitrate.MP3_320));
+
+            error.Message.ShouldContain("MP3_128");
+        }
+
+        [Fact]
+        public async Task AReplacementDeezerRefusesIsNamedWhenTheTrackItselfHasNoFile()
+        {
+            FakeDeezer deezer = new() { ListSizes = true };
+            deezer.AddTrack(1, 2);
+            deezer.AddTrack(2, Bitrate.FLAC);
+            deezer.NoRights.Add((2, "FLAC"));
+
+            NoSourcesAvailableException error = await Should.ThrowAsync<NoSourcesAvailableException>(() => DownloaderFor(deezer).GetRawTrackBytes(1, Bitrate.FLAC));
+
+            error.Message.ShouldContain("Deezer lists no file for it at this bitrate.");
+            error.Message.ShouldContain("A replacement for it failed: Deezer returned error 2002");
+        }
+
+        [Fact]
         public void APageThatIsNotAnObjectSaysNothingAboutTheFile()
         {
             Downloader.HasNoFile(null, Bitrate.FLAC).ShouldBeFalse();
@@ -180,6 +232,12 @@ namespace DeezNET.Tests
 
             public List<(long id, string format)> MediaCalls { get; } = [];
 
+            // "id/format" pairs the CDN answers with 403
+            public HashSet<string> RefusedByCdn { get; } = [];
+
+            // tracks that list a file at a bitrate but that the media endpoint has no rights to serve
+            public HashSet<(long id, string format)> NoRights { get; } = [];
+
             public void AddTrack(long id, params Bitrate[] available) => _tracks[id] = (available, null);
 
             public void AddTrack(long id, long fallback) => _tracks[id] = ([], fallback);
@@ -187,6 +245,9 @@ namespace DeezNET.Tests
             protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
             {
                 Uri uri = request.RequestUri!;
+
+                if (uri.Host == "cdn.test" && RefusedByCdn.Contains(uri.AbsolutePath.TrimStart('/')))
+                    return new HttpResponseMessage(HttpStatusCode.Forbidden);
 
                 if (uri.Host == "cdn.test")
                     return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent($"{uri.Segments[^2].TrimEnd('/')} {uri.Segments[^1]}") };
@@ -201,7 +262,7 @@ namespace DeezNET.Tests
                     lock (MediaCalls)
                         MediaCalls.Add((id, format));
 
-                    return _tracks[id].available.Any(b => b.ToString() == format)
+                    return _tracks[id].available.Any(b => b.ToString() == format) && !NoRights.Contains((id, format))
                         ? Json($$"""{"data":[{"media":[{"sources":[{"url":"https://cdn.test/{{id}}/{{format}}"}]}]}]}""")
                         : Json("""{"data":[{"errors":[{"code":2002,"message":"Track token has no sufficient rights on requested media"}]}]}""");
                 }

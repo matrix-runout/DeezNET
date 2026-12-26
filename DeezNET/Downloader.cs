@@ -303,8 +303,13 @@ public class Downloader
                     continue;
 
                 TrackUrls fallbackUrls = await GetTrackUrl(fallbackToken, bitrate, token);
-                encryptedUri = fallbackUrls.Data?.FirstOrDefault()?.Media?.FirstOrDefault()?.Sources?.FirstOrDefault()?.Url;
+                TrackUrls.Datum? fallbackData = fallbackUrls.Data?.FirstOrDefault();
+                encryptedUri = fallbackData?.Media?.FirstOrDefault()?.Sources?.FirstOrDefault()?.Url;
                 sourceId = GetServedId(current, fallbackId);
+
+                // a refusal comes back as an error on the track, not as an exception
+                if (encryptedUri == null && fallbackData?.Errors?.FirstOrDefault() is { } refusal)
+                    fallbackError = $"Deezer returned error {refusal.Code}: {refusal.Message}";
             }
             catch (Exception e) when (e is APIException or InvalidIDException or JsonException)
             {
@@ -394,8 +399,10 @@ public class Downloader
         {
             response.Dispose();
 
-            // a replacement the CDN refuses is no better than one with no source, so the lower bitrate still gets its turn
-            if (sourceId != trackId && fallback != null)
+            // A replacement the CDN refuses is no better than one with no source, so the lower bitrate still gets its
+            // turn. So does the next one down once the download is already below the bitrate that was asked for. The
+            // track itself refused at the requested bitrate is still an error, so the caller can try it again.
+            if ((sourceId != trackId || bitrate != lookups.Bitrate) && fallback != null)
                 return await GetEncryptedTrackData(trackId, fallback.Value, GetNextFallback(bitrate, fallback.Value), token, lookups);
 
             string served = sourceId != trackId ? $" (served as track ID {sourceId})" : "";
