@@ -3,6 +3,7 @@ using DeezNET.Exceptions;
 using DeezNET.Metadata;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using System.Net;
 using System.Text.RegularExpressions;
 
 namespace DeezNET;
@@ -303,8 +304,13 @@ public class Downloader
                     continue;
 
                 TrackUrls fallbackUrls = await GetTrackUrl(fallbackToken, bitrate, token);
-                encryptedUri = fallbackUrls.Data?.FirstOrDefault()?.Media?.FirstOrDefault()?.Sources?.FirstOrDefault()?.Url;
+                TrackUrls.Datum? fallbackData = fallbackUrls.Data?.FirstOrDefault();
+                encryptedUri = fallbackData?.Media?.FirstOrDefault()?.Sources?.FirstOrDefault()?.Url;
                 sourceId = GetServedId(current, fallbackId);
+
+                // a refusal comes back as an error on the track, not as an exception
+                if (encryptedUri == null && fallbackData?.Errors?.FirstOrDefault() is { } refusal)
+                    fallbackError = $"Deezer returned error {refusal.Code}: {refusal.Message}";
             }
             catch (Exception e) when (e is APIException or InvalidIDException or JsonException)
             {
@@ -368,7 +374,9 @@ public class Downloader
             if (skipped && fallbackError != null)
                 reason += $" A replacement for it failed: {fallbackError}";
 
-            NoSourcesAvailableException failure = new($"Track ID {trackId} has no available media sources for bitrate {bitrate}.{reason}");
+            // a file the CDN would not hand over on the way down says more than the bitrates below it having nothing
+            Exception failure = (Exception?)lookups.CdnFailure
+                ?? new NoSourcesAvailableException($"Track ID {trackId} has no available media sources for bitrate {bitrate}.{reason}");
             if (lookups.UseAlternatives)
                 throw lookups.Failure ?? failure;
 
@@ -394,12 +402,29 @@ public class Downloader
         {
             response.Dispose();
 
+            string served = sourceId != trackId ? $" (served as track ID {sourceId})" : "";
+            APIException cdnFailure = new($"The Deezer CDN returned {(int)response.StatusCode} {response.ReasonPhrase} for track ID {trackId}{served} at bitrate {bitrate}.");
+            lookups.CdnFailure ??= cdnFailure;
+
+            // The track's own file, once the download is already below the bitrate that was asked for and the CDN says
+            // the file is not there to be had. A server error or a rate limit is not that: the file may be served on
+            // the next try, so it stays an error. So does a refusal at the requested bitrate.
+            bool refusedBelow = bitrate != lookups.Bitrate
+                && response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.NotFound or HttpStatusCode.Gone;
+
             // a replacement the CDN refuses is no better than one with no source, so the lower bitrate still gets its turn
-            if (sourceId != trackId && fallback != null)
+            if ((sourceId != trackId || refusedBelow) && fallback != null)
                 return await GetEncryptedTrackData(trackId, fallback.Value, GetNextFallback(bitrate, fallback.Value), token, lookups);
 
-            string served = sourceId != trackId ? $" (served as track ID {sourceId})" : "";
-            throw new APIException($"The Deezer CDN returned {(int)response.StatusCode} {response.ReasonPhrase} for track ID {trackId}{served} at bitrate {bitrate}.");
+            // refused at the last bitrate: the same recording on another album still gets its turn
+            if (refusedBelow && !lookups.UseAlternatives && GetAlternativeAlbumIds(page).Any())
+            {
+                lookups.Failure = lookups.CdnFailure;
+                lookups.UseAlternatives = true;
+                return await GetEncryptedTrackData(trackId, lookups.Bitrate, lookups.Fallback, token, lookups);
+            }
+
+            throw cdnFailure;
         }
 
         Stream stream = await response.Content.ReadAsStreamAsync(token);
@@ -431,7 +456,10 @@ public class Downloader
 
         // set once the track and its fallbacks have nothing at any bitrate; Failure is what that ended with
         public bool UseAlternatives { get; set; }
-        public NoSourcesAvailableException? Failure { get; set; }
+        public Exception? Failure { get; set; }
+
+        // the first file the CDN answered for with an error status
+        public APIException? CdnFailure { get; set; }
     }
 
     // Labels reuse an ISRC for a different edit of a recording now and then. A track whose length is more than two
