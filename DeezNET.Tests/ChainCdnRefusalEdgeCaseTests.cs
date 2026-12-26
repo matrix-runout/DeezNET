@@ -80,7 +80,7 @@ namespace DeezNET.Tests
             deezer.MediaCalls.Count(c => c == (2, "FLAC")).ShouldBe(1);
         }
 
-        // a server error for an alternative is not a refusal, so it is still reported
+        // a server error for an alternative is not a refusal, so it is reported and the next album is not asked
         [Fact]
         public async Task AServerErrorForAnAlternativeDoesNotMoveToTheNextOne()
         {

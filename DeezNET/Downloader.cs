@@ -346,11 +346,16 @@ public class Downloader
                     if (string.IsNullOrEmpty(alternativeToken) || HasNoFile(alternative, bitrate) || !IsSameLength(page["DATA"], alternative))
                         continue;
 
+                    // two albums can list the track under IDs that are served as the same file
+                    long servedId = GetServedId(alternative, alternativeId);
+                    if (lookups.Spent.Contains((servedId, bitrate)))
+                        continue;
+
                     TrackUrls alternativeUrls = await GetTrackUrl(alternativeToken, bitrate, token);
                     encryptedUri = alternativeUrls.Data?.FirstOrDefault()?.Media?.FirstOrDefault()?.Sources?.FirstOrDefault()?.Url;
                     if (encryptedUri != null)
                     {
-                        sourceId = GetServedId(alternative, alternativeId);
+                        sourceId = servedId;
                         alternativeUsed = alternativeId;
                         break;
                     }
@@ -361,6 +366,7 @@ public class Downloader
                 {
                     // one alternative Deezer can't show or serve leaves the others, and the lower bitrate, their turn
                     fallbackError ??= e.Message;
+                    lookups.Spent.Add((alternativeId, bitrate));
                 }
             }
         }
@@ -383,7 +389,7 @@ public class Downloader
             Exception failure = (Exception?)lookups.CdnFailure
                 ?? new NoSourcesAvailableException($"Track ID {trackId} has no available media sources for bitrate {bitrate}.{reason}");
             if (lookups.UseAlternatives)
-                throw lookups.Failure ?? failure;
+                throw lookups.CdnFailure ?? lookups.Failure ?? failure;
 
             // nothing at any bitrate: go through them once more for the same recording on another album
             if (GetAlternativeAlbumIds(page).Any())
@@ -421,11 +427,12 @@ public class Downloader
             if (alternativeUsed != null && refused)
             {
                 lookups.Spent.Add((alternativeUsed.Value, bitrate));
+                lookups.Spent.Add((sourceId, bitrate));
                 return await GetEncryptedTrackData(trackId, bitrate, fallback, token, lookups);
             }
 
             // a replacement the CDN refuses is no better than one with no source, so the lower bitrate still gets its turn
-            if ((sourceId != trackId || refusedBelow) && fallback != null)
+            if (((sourceId != trackId && refused) || refusedBelow) && fallback != null)
                 return await GetEncryptedTrackData(trackId, fallback.Value, GetNextFallback(bitrate, fallback.Value), token, lookups);
 
             // refused at the last bitrate: the same recording on another album still gets its turn
