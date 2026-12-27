@@ -61,6 +61,42 @@ namespace DeezNET.Tests
             Encoding.UTF8.GetString(audio).ShouldBe("2 FLAC");
         }
 
+        // the CDN refuses the first other album's copy: the next album's copy is tried at the same bitrate
+        [Fact]
+        public async Task ARefusedAlternativeLeavesTheNextOneItsTurn()
+        {
+            FakeDeezer deezer = new();
+            deezer.AddTrack(1, isrc: "GBABC2400001", albums: [20, 21]);
+            deezer.AddTrack(2, isrc: "GBABC2400001", available: [Bitrate.FLAC]);
+            deezer.AddTrack(3, isrc: "GBABC2400001", available: [Bitrate.FLAC]);
+            deezer.AddAlbum(20, (2, "GBABC2400001"));
+            deezer.AddAlbum(21, (3, "GBABC2400001"));
+            deezer.CdnStatus["2/FLAC"] = HttpStatusCode.Forbidden;
+
+            byte[] audio = await DownloaderFor(deezer).GetRawTrackBytes(1, Bitrate.FLAC, Bitrate.MP3_320);
+
+            Encoding.UTF8.GetString(audio).ShouldBe("3 FLAC");
+            deezer.CdnCalls.ShouldBe(["2/FLAC", "3/FLAC"]);
+            deezer.MediaCalls.Count(c => c == (2, "FLAC")).ShouldBe(1);
+        }
+
+        // a server error for an alternative is not a refusal, so it is reported and the next album is not asked
+        [Fact]
+        public async Task AServerErrorForAnAlternativeDoesNotMoveToTheNextOne()
+        {
+            FakeDeezer deezer = new();
+            deezer.AddTrack(1, isrc: "GBABC2400001", albums: [20, 21]);
+            deezer.AddTrack(2, isrc: "GBABC2400001", available: [Bitrate.FLAC]);
+            deezer.AddTrack(3, isrc: "GBABC2400001", available: [Bitrate.FLAC]);
+            deezer.AddAlbum(20, (2, "GBABC2400001"));
+            deezer.AddAlbum(21, (3, "GBABC2400001"));
+            deezer.CdnStatus["2/FLAC"] = HttpStatusCode.ServiceUnavailable;
+
+            await Should.ThrowAsync<APIException>(() => DownloaderFor(deezer).GetRawTrackBytes(1, Bitrate.FLAC));
+
+            deezer.CdnCalls.ShouldBe(["2/FLAC"]);
+        }
+
         // After a refusal below the requested bitrate the second pass asks only the alternative, and each refused file
         // is requested from the CDN once. The error is the first refusal.
         [Fact]
