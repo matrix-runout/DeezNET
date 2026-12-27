@@ -348,7 +348,7 @@ public class Downloader
 
                     // two albums can list the track under IDs that are served as the same file
                     long servedId = GetServedId(alternative, alternativeId);
-                    if (lookups.Spent.Contains((servedId, bitrate)))
+                    if (lookups.Refused.Contains((servedId, bitrate)))
                         continue;
 
                     TrackUrls alternativeUrls = await GetTrackUrl(alternativeToken, bitrate, token);
@@ -425,7 +425,7 @@ public class Downloader
 
             // a refused file is not asked for again when another album lists the track under an ID served as the same file
             if (refused)
-                lookups.Spent.Add((sourceId, bitrate));
+                lookups.Refused.Add((sourceId, bitrate));
 
             // the same recording on the next album gets its turn at this bitrate before the bitrate below does
             if (alternativeUsed != null && refused)
@@ -480,8 +480,12 @@ public class Downloader
         public bool UseAlternatives { get; set; }
         public Exception? Failure { get; set; }
 
-        // alternatives that had no source at a bitrate, and the files the CDN refused
+        // alternatives that are not asked again at a bitrate: no source, a page that failed, or a refused file
         public HashSet<(long id, Bitrate bitrate)> Spent { get; } = [];
+
+        // The files the CDN refused, by the ID they are served as. Kept apart from Spent: an alternative whose page
+        // failed says nothing about the file another album serves under that same ID.
+        public HashSet<(long id, Bitrate bitrate)> Refused { get; } = [];
 
         // the first file the CDN answered for with an error status
         public APIException? CdnFailure { get; set; }
