@@ -423,11 +423,14 @@ public class Downloader
             bool refused = response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.NotFound or HttpStatusCode.Gone;
             bool refusedBelow = bitrate != lookups.Bitrate && refused;
 
+            // a refused file is not asked for again when another album lists the track under an ID served as the same file
+            if (refused)
+                lookups.Spent.Add((sourceId, bitrate));
+
             // the same recording on the next album gets its turn at this bitrate before the bitrate below does
             if (alternativeUsed != null && refused)
             {
                 lookups.Spent.Add((alternativeUsed.Value, bitrate));
-                lookups.Spent.Add((sourceId, bitrate));
                 return await GetEncryptedTrackData(trackId, bitrate, fallback, token, lookups);
             }
 
@@ -477,7 +480,7 @@ public class Downloader
         public bool UseAlternatives { get; set; }
         public Exception? Failure { get; set; }
 
-        // alternatives that had no source at a bitrate, or whose file the CDN refused
+        // alternatives that had no source at a bitrate, and the files the CDN refused
         public HashSet<(long id, Bitrate bitrate)> Spent { get; } = [];
 
         // the first file the CDN answered for with an error status

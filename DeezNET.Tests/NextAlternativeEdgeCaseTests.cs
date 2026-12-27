@@ -119,7 +119,23 @@ namespace DeezNET.Tests
             deezer.CdnCalls.ShouldBe(["2/FLAC", "4/FLAC"]);
         }
 
-        // clean: a refusal followed by a server error for the next alternative reports the server error
+        // another album lists the track under an ID served as the track's own file, which the CDN already refused
+        [Fact]
+        public async Task AnAlternativeServedAsTheTracksOwnRefusedFileIsNotRequestedAgain()
+        {
+            FakeDeezer deezer = WithAlternatives(2, 3);
+            deezer.SetAvailable(1, Bitrate.MP3_320);
+            deezer.SetAvailable(3, Bitrate.MP3_320);
+            deezer.ServedAs[2] = 1;
+            deezer.CdnStatus["1/MP3_320"] = HttpStatusCode.Forbidden;
+
+            byte[] audio = await DownloaderFor(deezer).GetRawTrackBytes(1, Bitrate.FLAC, Bitrate.MP3_320);
+
+            Encoding.UTF8.GetString(audio).ShouldBe("3 MP3_320");
+            deezer.CdnCalls.ShouldBe(["1/MP3_320", "3/MP3_320"]);
+        }
+
+        // a refusal followed by a server error for the next alternative reports the server error
         [Fact]
         public async Task RefusalThenServerError_NoFallback_ReportsTheServerError()
         {
@@ -134,7 +150,7 @@ namespace DeezNET.Tests
             error.Message.ShouldContain("served as track ID 3");
         }
 
-        // clean: three refused alternatives, the lower bitrate then serves the first one; every response is disposed
+        // three refused alternatives, the lower bitrate then serves the first one; every response is disposed
         [Fact]
         public async Task AllRefusedAtFlac_LowerBitrateStartsAgainFromTheFirstAlternative()
         {
@@ -153,7 +169,7 @@ namespace DeezNET.Tests
             deezer.ErrorResponses.ShouldAllBe(r => r.Disposed);
         }
 
-        // clean: upward fallback (MP3 128 then MP3 320) with refused alternatives terminates
+        // upward fallback (MP3 128 then MP3 320) with refused alternatives terminates
         [Fact]
         public async Task UpwardFallbackWithRefusedAlternativesTerminates()
         {
@@ -167,7 +183,7 @@ namespace DeezNET.Tests
             deezer.CdnCalls.ShouldBe(["2/MP3_128", "3/MP3_128", "2/MP3_320", "3/MP3_320"]);
         }
 
-        // clean: the track's own refusal below the requested bitrate stays the reported error after refused alternatives
+        // the track's own refusal below the requested bitrate stays the reported error after refused alternatives
         [Fact]
         public async Task OwnRefusalStaysTheErrorAfterRefusedAlternatives()
         {
