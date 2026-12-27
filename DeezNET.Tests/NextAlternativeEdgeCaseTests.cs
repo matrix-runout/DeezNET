@@ -135,6 +135,20 @@ namespace DeezNET.Tests
             deezer.CdnCalls.ShouldBe(["1/MP3_320", "3/MP3_320"]);
         }
 
+        // an alternative whose page fails says nothing about the file another album serves under that same ID
+        [Fact]
+        public async Task AnAlternativeServedUnderTheIdOfOneWhosePageFailedIsStillRequested()
+        {
+            FakeDeezer deezer = WithAlternatives(2, 3);
+            deezer.PageErrors.Add(2);
+            deezer.ServedAs[3] = 2;
+
+            byte[] audio = await DownloaderFor(deezer).GetRawTrackBytes(1, Bitrate.FLAC);
+
+            Encoding.UTF8.GetString(audio).ShouldBe("2 FLAC");
+            deezer.CdnCalls.ShouldBe(["2/FLAC"]);
+        }
+
         // a refusal followed by a server error for the next alternative reports the server error
         [Fact]
         public async Task RefusalThenServerError_NoFallback_ReportsTheServerError()
